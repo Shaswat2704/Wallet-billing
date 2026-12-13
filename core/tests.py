@@ -319,3 +319,113 @@ class ExtraRules(BaseCase):
         w.balance = Decimal("-1")
         with self.assertRaises(IntegrityError), transaction.atomic():
             w.save()
+
+
+class AuditEdgeCases(BaseCase):
+    def test_assign_validation(self):
+        sid = self.uc.post("/api/sessions/").data["id"]
+        # assigning a non-provider (a USER id) and an unknown id -> 400
+        self.assertEqual(self.uc.post(f"/api/sessions/{sid}/assign/", {"provider_id": self.user.id}).status_code, 400)
+        self.assertEqual(self.uc.post(f"/api/sessions/{sid}/assign/", {"provider_id": 99999}).status_code, 400)
+        self.assertEqual(self.uc.post(f"/api/sessions/{sid}/assign/", {}).status_code, 400)
+        # assign twice -> 400
+        self.assertEqual(self.uc.post(f"/api/sessions/{sid}/assign/", {"provider_id": self.provider.id}).status_code, 200)
+        self.assertEqual(self.uc.post(f"/api/sessions/{sid}/assign/", {"provider_id": self.provider.id}).status_code, 400)
+        # someone else's session -> 404
+        eve = self.client_for(self.make_user("eve", "USER"))
+        self.assertEqual(eve.post(f"/api/sessions/{sid}/assign/", {"provider_id": self.provider.id}).status_code, 404)
+
+    def test_role_restrictions_on_transitions(self):
+        self.fund("500")
+        sid = self.accepted_session()
+        self.assertEqual(self.pc.post(f"/api/sessions/{sid}/start/").status_code, 403)  # provider can't start
+
+    def test_cannot_cancel_in_progress(self):
+        self.fund("500")
+        sid = self.accepted_session()
+        self.uc.post(f"/api/sessions/{sid}/start/")
+        self.assertEqual(self.uc.post(f"/api/sessions/{sid}/cancel/").status_code, 400)
+
+    def test_callback_pending_status_rejected(self):
+        ref = self.uc.post("/api/wallet/recharge/", {"amount": "100"}).data["reference"]
+        r = APIClient().post("/api/wallet/recharge/callback/", {"reference": ref, "status": "pending"}, **SECRET)
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.balance(), Decimal("0.00"))
+
+    def test_end_immediately_charges_first_minute(self):
+        self.fund("500")
+        sid = self.accepted_session()
+        self.uc.post(f"/api/sessions/{sid}/start/")
+        r = self.uc.post(f"/api/sessions/{sid}/end/")
+        self.assertEqual(r.data["billed_minutes"], 1)
+        self.assertEqual(r.data["talk_seconds"], 0)
+        self.assertEqual(self.balance(), Decimal("450.00"))
+
+    def test_boundaries_exactly_60_vs_61_seconds(self):
+        self.fund("500")
+        sid = self.accepted_session()
+        self.uc.post(f"/api/sessions/{sid}/start/")
+        self.tick(60)
+        self.uc.post(f"/api/sessions/{sid}/bill/")
+        self.assertEqual(Session.objects.get(pk=sid).billed_minutes, 1)
+        self.tick(1)
+        self.uc.post(f"/api/sessions/{sid}/bill/")
+        self.assertEqual(Session.objects.get(pk=sid).billed_minutes, 2)
+
+    def test_balance_hits_exactly_zero_then_ends_next_minute(self):
+        self.fund("250")
+        sid = self.accepted_session()
+        self.uc.post(f"/api/sessions/{sid}/start/")  # 200
+        self.tick(241)
+        self.uc.post(f"/api/sessions/{sid}/bill/")  # minute 5 paid -> 0, still running
+        self.assertEqual(self.balance(), Decimal("0.00"))
+        self.assertEqual(Session.objects.get(pk=sid).status, "in_progress")
+        self.tick(60)  # 301s: minute 6 unaffordable
+        r = self.uc.post(f"/api/sessions/{sid}/bill/")
+        self.assertEqual(r.data["ended_by_detail"], "system : Insufficient Balance")
+        self.assertEqual(r.data["talk_seconds"], 300)
+        self.assertEqual(self.balance(), Decimal("0.00"))
+
+    def test_billing_completed_session_is_noop_and_provider_end_after_system_end(self):
+        self.fund("250")
+        sid = self.accepted_session()
+        self.uc.post(f"/api/sessions/{sid}/start/")
+        self.tick(400)
+        self.uc.post(f"/api/sessions/{sid}/bill/")  # system ends it
+        before = self.balance()
+        for _ in range(3):
+            self.assertEqual(self.pc.post(f"/api/sessions/{sid}/bill/").status_code, 200)
+        self.assertEqual(self.balance(), before)
+        self.assertEqual(self.pc.post(f"/api/sessions/{sid}/end/").status_code, 400)
+
+    def test_non_participant_cannot_bill(self):
+        self.fund("500")
+        sid = self.accepted_session()
+        self.uc.post(f"/api/sessions/{sid}/start/")
+        eve = self.client_for(self.make_user("eve", "USER"))
+        self.assertEqual(eve.post(f"/api/sessions/{sid}/bill/").status_code, 404)
+
+    def test_management_command_runs(self):
+        from io import StringIO
+        from django.core.management import call_command
+        self.fund("500")
+        sid = self.accepted_session()
+        self.uc.post(f"/api/sessions/{sid}/start/")
+        self.tick(130)
+        out = StringIO()
+        call_command("bill_active_sessions", stdout=out)
+        self.assertIn("Billed 1", out.getvalue())
+        self.assertEqual(Session.objects.get(pk=sid).billed_minutes, 3)
+
+    def test_ledger_always_reconciles_with_balance(self):
+        self.fund("0")
+        ref = self.uc.post("/api/wallet/recharge/", {"amount": "400"}).data["reference"]
+        APIClient().post("/api/wallet/recharge/callback/", {"reference": ref, "status": "success"}, **SECRET)
+        sid = self.accepted_session()
+        self.uc.post(f"/api/sessions/{sid}/start/")
+        self.tick(200)
+        self.uc.post(f"/api/sessions/{sid}/end/")
+        from django.db.models import Sum
+        credits = WalletEntry.objects.filter(entry_type="credit").aggregate(s=Sum("amount"))["s"] or 0
+        debits = WalletEntry.objects.filter(entry_type="debit").aggregate(s=Sum("amount"))["s"] or 0
+        self.assertEqual(self.balance(), credits - debits)

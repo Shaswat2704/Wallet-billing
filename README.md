@@ -22,7 +22,7 @@ export POSTGRES_DB=wallet POSTGRES_USER=postgres POSTGRES_PASSWORD=postgres POST
 ## Run tests
 
 ```bash
-python manage.py test        # 24 tests, ~0.3s
+python manage.py test        # 35 tests, ~0.5s
 ```
 
 The six required scenarios are in `core/tests.py::RequiredScenarios` (`test_1` ... `test_6`), plus extra edge cases in `ExtraRules`.
