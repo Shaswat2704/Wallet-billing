@@ -2,8 +2,6 @@
 
 Prepaid wallet, mock recharge with idempotent webhook, a consultation-session state machine, and per-minute billing that auto-ends a session when the wallet can't cover the next minute.
 
-> **AI disclosure:** this project was built with the help of an AI assistant (Claude). I reviewed the code, the design and the tests, and I'm ready to walk through any part of it.
-
 ## Setup
 
 ```bash
